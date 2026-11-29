@@ -1,0 +1,11 @@
+{
+  "status": "DEMO ONLY",
+  "training_rows": 166,
+  "class_counts": {
+    "AMUSED / LAUGHING": 42,
+    "SARCASTIC / IRONIC": 42,
+    "SAD / DISTRESSED": 41,
+    "NEUTRAL": 41
+  },
+  "note": "Curated examples for interface smoke testing only; not research-grade or a substitute for public dataset training."
+}
