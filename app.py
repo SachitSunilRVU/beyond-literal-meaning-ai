@@ -1,9 +1,12 @@
 
 import streamlit as st
 import pandas as pd
+import numpy as np
+import joblib
+
+from pathlib import Path
 from src.predict import load_model, predict
 from src.context_model import predict_with_context
-from pathlib import Path
 
 st.set_page_config(
     page_title="Beyond Literal Meaning AI",
@@ -49,15 +52,94 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-# -------------------- MODEL --------------------
+# -------------------- MODEL LOADING --------------------
 
-model = load_model()
+@st.cache_resource
+def load_hybrid_models():
+    folder = Path("models/hybrid")
+
+    files = {
+        "emotion_vectorizer": "emotion_vectorizer.joblib",
+        "emotion_model": "emotion_model.joblib",
+        "sarcasm_vectorizer": "sarcasm_vectorizer.joblib",
+        "sarcasm_model": "sarcasm_model.joblib",
+        "metadata": "metadata.json"
+    }
+
+    loaded = {}
+
+    for key, filename in files.items():
+        path = folder / filename
+        if not path.exists():
+            raise FileNotFoundError(f"Missing hybrid artifact: {path}")
+
+        if filename.endswith(".json"):
+            import json
+            with open(path, "r") as f:
+                loaded[key] = json.load(f)
+        else:
+            loaded[key] = joblib.load(path)
+
+    return loaded
+
+
+baseline_model = load_model()
 real_model = Path("models/tfidf_logreg.joblib").exists()
 
-if model is None:
-    st.error("No model artifact found. Check the models folder.")
-elif not real_model:
-    st.warning("DEMO MODEL: This is a curated demonstration model, not the research model.")
+hybrid_models = None
+hybrid_error = None
+
+try:
+    hybrid_models = load_hybrid_models()
+except Exception as e:
+    hybrid_error = str(e)
+
+
+# -------------------- HYBRID PREDICTION --------------------
+
+def predict_hybrid(text, models):
+    emotion_vectorizer = models["emotion_vectorizer"]
+    emotion_model = models["emotion_model"]
+    sarcasm_vectorizer = models["sarcasm_vectorizer"]
+    sarcasm_model = models["sarcasm_model"]
+
+    threshold = models["metadata"]["sarcasm_threshold"]
+
+    emotion_x = emotion_vectorizer.transform([text])
+    sarcasm_x = sarcasm_vectorizer.transform([text])
+
+    emotion_probabilities = emotion_model.predict_proba(emotion_x)[0]
+    sarcasm_probability = sarcasm_model.predict_proba(sarcasm_x)[0][1]
+
+    # Convert the two-stage output into four category scores.
+    probabilities = {}
+
+    for label, probability in zip(
+        emotion_model.classes_,
+        emotion_probabilities
+    ):
+        probabilities[label] = float(
+            probability * (1 - sarcasm_probability)
+        )
+
+    probabilities["SARCASTIC / IRONIC"] = float(sarcasm_probability)
+
+    predicted_emotion = emotion_model.classes_[
+        np.argmax(emotion_probabilities)
+    ]
+
+    if sarcasm_probability >= threshold:
+        predicted_label = "SARCASTIC / IRONIC"
+    else:
+        predicted_label = predicted_emotion
+
+    return {
+        "label": predicted_label,
+        "confidence": probabilities[predicted_label],
+        "probabilities": probabilities,
+        "sarcasm_probability": float(sarcasm_probability),
+        "threshold": threshold
+    }
 
 
 # -------------------- SIDEBAR --------------------
@@ -73,9 +155,18 @@ with st.sidebar:
         "Predictions are model estimates, not objective emotional assessments."
     )
 
-    st.markdown("### Deployed model")
-    st.write("TF-IDF + Logistic Regression" if real_model else "Curated demo model")
-    st.caption("DistilBERT was evaluated separately as the advanced research model.")
+    st.markdown("### Available models")
+    st.write(
+        "TF-IDF + Logistic Regression"
+        if real_model else "Curated demo model"
+    )
+
+    if hybrid_models:
+        st.write("Hybrid emotion + sarcasm classifier")
+    else:
+        st.warning("Hybrid model files unavailable.")
+
+    st.caption("DistilBERT was evaluated separately as a research model.")
 
 
 # -------------------- EXAMPLES --------------------
@@ -89,17 +180,36 @@ examples = {
 
 with st.expander("Try a sample"):
     sample = st.selectbox("Example", list(examples))
+
     if st.button("Load example"):
         st.session_state["input_text"] = examples[sample]
 
 
 # -------------------- PREDICTION INTERFACE --------------------
 
-mode = st.radio(
-    "Mode",
-    ["Text-only", "Context-assisted"],
+available_engines = ["TF-IDF + Logistic Regression"]
+
+if hybrid_models:
+    available_engines.append("Hybrid")
+
+engine = st.radio(
+    "Choose prediction model",
+    available_engines,
     horizontal=True
 )
+
+if engine == "Hybrid":
+    mode = "Text-only"
+    st.caption(
+        "Hybrid architecture: three-class emotion classifier "
+        "+ binary sarcasm specialist."
+    )
+else:
+    mode = st.radio(
+        "Mode",
+        ["Text-only", "Context-assisted"],
+        horizontal=True
+    )
 
 text = st.text_area(
     "Text to analyse",
@@ -127,34 +237,55 @@ if mode == "Context-assisted":
     )
 
 
+# -------------------- RUN PREDICTION --------------------
+
 if st.button("Analyse meaning", type="primary", use_container_width=True):
 
     if not text.strip():
         st.error("Enter text first.")
 
-    elif model is None:
-        st.error("Model unavailable.")
+    elif baseline_model is None:
+        st.error("Baseline model unavailable.")
+
+    elif engine == "Hybrid" and hybrid_models is None:
+        st.error("Hybrid model files are unavailable.")
 
     else:
-        result = (
-            predict(model, text)
-            if mode == "Text-only"
-            else predict_with_context(model, text, context, situation)
-        )
+        if engine == "Hybrid":
+            result = predict_hybrid(text, hybrid_models)
+            baseline = None
+        else:
+            result = (
+                predict(baseline_model, text)
+                if mode == "Text-only"
+                else predict_with_context(
+                    baseline_model, text, context, situation
+                )
+            )
 
-        baseline = (
-            predict(model, text)
-            if mode == "Context-assisted" and compare
-            else None
-        )
+            baseline = (
+                predict(baseline_model, text)
+                if mode == "Context-assisted" and compare
+                else None
+            )
 
         st.subheader("Prediction")
-        st.metric(result["label"], f"Score: {result['confidence']:.1%}")
-
-        st.caption(
-            f"Processed into {result['chunks']} chunk(s). "
-            "Scores are not calibrated certainty."
+        st.metric(
+            result["label"],
+            f"Score: {result['confidence']:.1%}"
         )
+
+        if engine == "Hybrid":
+            st.caption(
+                f"Sarcasm specialist score: "
+                f"{result['sarcasm_probability']:.1%} | "
+                f"Override threshold: {result['threshold']:.2f}"
+            )
+        else:
+            st.caption(
+                f"Processed into {result.get('chunks', 1)} chunk(s). "
+                "Scores are not calibrated certainty."
+            )
 
         if baseline:
             x, y = st.columns(2)
@@ -187,15 +318,22 @@ if st.button("Analyse meaning", type="primary", use_container_width=True):
         st.subheader("Category score distribution")
         st.bar_chart(scores)
 
-        if result["chunks"] > 1:
+        if result.get("chunks", 1) > 1:
             st.subheader("Chunk-level predictions")
             st.write(result["chunk_predictions"])
 
-        st.info(
-            "The model may misread slang, culture-specific references, "
-            "mixed emotions, long paragraphs or sarcasm. "
-            "Do not use it to judge a person's mental state."
-        )
+        if engine == "Hybrid":
+            st.info(
+                "The hybrid uses a separate sarcasm specialist. "
+                "Its threshold increases sarcasm recall but can also "
+                "cause neutral messages to be flagged as sarcastic."
+            )
+        else:
+            st.info(
+                "The model may misread slang, culture-specific references, "
+                "mixed emotions, long paragraphs or sarcasm. "
+                "Do not use it to judge a person's mental state."
+            )
 
 
 # -------------------- RESEARCH RESULTS --------------------
@@ -204,24 +342,76 @@ st.divider()
 st.header("📊 Research & Model Evaluation")
 
 st.markdown("""
-The project compares a traditional machine-learning classifier
-against a fine-tuned transformer model using a four-category
-emotion and sarcasm classification task.
+The project evaluates traditional machine learning, transformer-based
+classification and a two-stage hybrid architecture for four-category
+emotion and sarcasm detection.
 """)
 
-m1, m2 = st.columns(2)
+st.markdown("### Overall model comparison")
 
-with m1:
-    st.markdown("### TF-IDF + Logistic Regression")
-    st.metric("Test Accuracy", "78.67%")
-    st.metric("Macro F1", "71.98%")
-    st.metric("Weighted F1", "79.14%")
+comparison = pd.DataFrame({
+    "Model": [
+        "TF-IDF baseline (hybrid experiment)",
+        "Hybrid emotion + sarcasm",
+        "DistilBERT",
+        "BERT-Tiny"
+    ],
+    "Accuracy": [77.93, 77.32, 81.62, 78.81],
+    "Macro F1": [71.34, 71.49, 75.71, 62.75],
+    "Weighted F1": [78.51, 78.19, 81.87, 76.24]
+})
 
-with m2:
-    st.markdown("### DistilBERT")
-    st.metric("Test Accuracy", "81.62%", "+2.96 percentage points")
-    st.metric("Macro F1", "75.71%", "+3.73 percentage points")
-    st.metric("Weighted F1", "81.87%")
+st.dataframe(comparison, use_container_width=True, hide_index=True)
+
+st.bar_chart(
+    comparison.set_index("Model")[
+        ["Accuracy", "Macro F1", "Weighted F1"]
+    ]
+)
+
+# -------------------- HYBRID ANALYSIS --------------------
+
+st.markdown("### Hybrid model: sarcasm specialist")
+
+h1, h2, h3 = st.columns(3)
+
+with h1:
+    st.metric("Sarcasm precision", "44.0%")
+
+with h2:
+    st.metric("Sarcasm recall", "74.3%", "+8.4 percentage points")
+
+with h3:
+    st.metric("Sarcasm F1", "56.0%", "+1 percentage point")
+
+st.markdown("""
+The hybrid architecture separates general emotion classification from
+sarcasm detection. A three-class emotion classifier predicts Sad,
+Amused or Neutral, while a binary specialist estimates sarcasm probability.
+A threshold selected on validation data determines whether the final
+prediction is overridden to Sarcastic / Ironic.
+""")
+
+threshold_results = pd.DataFrame({
+    "Threshold": [0.40, 0.45, 0.50, 0.54, 0.60, 0.65, 0.70],
+    "Precision": [43.7, 45.7, 47.5, 49.8, 50.4, 52.4, 53.8],
+    "Recall": [74.6, 71.9, 69.7, 66.4, 59.4, 55.9, 50.7],
+    "F1-score": [55.1, 55.9, 56.5, 56.9, 54.5, 54.1, 52.2]
+})
+
+st.markdown("#### Validation threshold analysis")
+st.dataframe(
+    threshold_results,
+    use_container_width=True,
+    hide_index=True
+)
+
+st.caption(
+    "Threshold 0.54 was selected using validation data. "
+    "The hybrid test results were evaluated separately."
+)
+
+# -------------------- DISTILBERT --------------------
 
 st.markdown("### DistilBERT per-class performance")
 
@@ -243,37 +433,37 @@ st.dataframe(
     hide_index=True
 )
 
-comparison = pd.DataFrame({
-    "Model": [
-        "TF-IDF + Logistic Regression",
-        "DistilBERT"
-    ],
-    "Accuracy": [78.67, 81.62],
-    "Macro F1": [71.98, 75.71],
-    "Weighted F1": [79.14, 81.87]
-})
-
-st.markdown("### Model comparison")
-st.bar_chart(
-    comparison.set_index("Model")[["Accuracy", "Macro F1", "Weighted F1"]]
-)
+# -------------------- RESEARCH INTERPRETATION --------------------
 
 st.markdown("""
 <div class='research'>
 <b>Research interpretation</b><br><br>
-DistilBERT achieved higher test accuracy and macro F1 than
-the TF-IDF baseline. However, SARCASTIC / IRONIC remained
-the most challenging category, with an F1-score of 57.44%.<br><br>
-The deployed interactive application uses TF-IDF + Logistic
-Regression. DistilBERT was trained and evaluated separately.
-The context-assisted interface concatenates available context
-with the input; it is not a separately trained conversational model.
+
+DistilBERT achieved the strongest overall results in the reported
+transformer comparison, with 81.62% accuracy and 75.71% macro F1.<br><br>
+
+The hybrid architecture increased sarcasm recall from approximately
+65.9% to 74.3%, while macro F1 increased slightly from 71.34% to 71.49%.
+This improvement came with lower accuracy and more false-positive
+sarcasm predictions, illustrating the precision-recall trade-off.<br><br>
+
+BERT-Tiny achieved 78.81% accuracy but a lower macro F1 of 62.75%,
+indicating weaker balanced performance across the four classes.<br><br>
+
+The deployed application runs TF-IDF and the hybrid model locally.
+DistilBERT and BERT-Tiny were evaluated separately and are presented
+as research comparisons.<br><br>
+
+The context-assisted interface uses the existing TF-IDF model with
+additional context concatenated to the input. It is not a separately
+trained conversational model.
 </div>
 """, unsafe_allow_html=True)
 
 st.caption(
-    "Evaluation: 3,417 held-out test samples. "
-    "Results are based on mapped GoEmotions and TweetEval-Irony data. "
+    "The hybrid comparison uses the same 3,417-example held-out test "
+    "split for its baseline and hybrid. DistilBERT and BERT-Tiny "
+    "results are from their separately reported experiments. "
     "Dataset-source and class-imbalance limitations apply."
 )
 
