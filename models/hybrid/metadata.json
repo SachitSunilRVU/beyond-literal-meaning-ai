@@ -1,1 +1,12 @@
-
+{
+  "labels": [
+    "SAD / DISTRESSED",
+    "AMUSED / LAUGHING",
+    "SARCASTIC / IRONIC",
+    "NEUTRAL"
+  ],
+  "sarcasm_threshold": 0.5399999999999998,
+  "validation_macro_f1": 0.7082323571022041,
+  "baseline_test_macro_f1": 0.7133774135983285,
+  "hybrid_test_macro_f1": 0.7149012759861146
+}
